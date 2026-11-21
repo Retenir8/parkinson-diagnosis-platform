@@ -1,6 +1,6 @@
 [package]
 name = "multimodal-clinical-assessment"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local multimodal clinical movement assessment desktop shell"
 authors = ["Medical Innovation Team"]
 edition = "2021"
