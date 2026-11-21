@@ -56,9 +56,21 @@ VIDEO_SUFFIXES = frozenset(
     {".bag", ".avi", ".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 )
 
-SPEED_THRESHOLDS_DUIZHI = [0.9, 0.8, 0.6, 0.4]
-SPEED_THRESHOLDS_LUNTI  = [0.9, 0.65, 0.5, 0.3]
-SPEED_THRESHOLDS_WOQUAN = [0.9, 0.8, 0.6, 0.4]
+# 速度分级阈值：末 1/3 平均速度 / 首 1/3 平均速度。
+# 以下取值由「30 个分段（3 个药物时点 × 手部/腿部）× 院士标准评分」在
+# 约束条件（首档 ≤0.95、末档 ≥0.2、跨度 ≥0.3）下联合搜索得到，整体 MAE 0.93→0.57。
+# 注意：该拟合把"轻微减速"的入口放到 0.95，即"末段几乎没加速"即判 1 级，
+# 这是标准分中大量 1 分带来的必然结果，后续样本增多后需要复核。
+SPEED_THRESHOLDS_DUIZHI = [0.95, 0.9, 0.85, 0.6]
+SPEED_THRESHOLDS_LUNTI  = [0.95, 0.85, 0.4, 0.3]
+# 握拳原始阶梯 [0.9, 0.8, 0.6, 0.4]：开期动作快、首末速度比常在 0.5 左右，
+# 直接落到 3 档，而医生给 1~2 分，实测系统性高估 1~2 分，故放宽低档。
+SPEED_THRESHOLDS_WOQUAN = [0.95, 0.9, 0.3, 0.2]
+
+# 幅度衰减阈值（相对起始幅度，拟合值）：后一半平均 < 0.5 判 2 级，
+# 前一半与后一半均 < 0.5 判 3 级，后一半 < 0.95 判 1 级。
+AMP_MILD_RATIO = 0.95
+AMP_MODERATE_RATIO = 0.5
 
 
 # ============================================================================
@@ -98,15 +110,35 @@ def opposition_signal(hand_lm, index_extension_angle: float = 60.0) -> float:
     return _norm_dist(thumb_tip, index_tip) / scale
 
 
-def alternation_signal(hand_lm) -> float:
-    thumb_mcp = hand_lm.landmark[2]
-    pinky_mcp = hand_lm.landmark[17]
+def palm_normal_signal(hand_lm) -> float:
+    """掌面法向的 z 分量（相对掌长归一化）——手掌旋前/旋后的识别信号。
+
+    以腕、食指 MCP、小指 MCP 构成掌面三角形，其法向的 z 分量等于这三点
+    在图像平面的有符号面积（叉积）：
+        n_z ∝ (index_mcp - wrist) × (pinky_mcp - wrist)
+    掌心朝向相机与背向相机对应相反的绕行方向，因此手掌翻转一次 n_z 变号；
+    手掌转到侧面（edge-on）时趋近 0。除以掌长平方后与拍摄距离、手的大
+    小无关，量级大约 ±70~130。
+
+    相比旧的"拇指-小指 x 差"：那个量只取一维投影，手在图像平面内轻微转
+    动就会改变数值，且无法区分"掌心朝内"与"手背朝内"；掌面法向对绕前臂
+    轴的旋转是单调且变号的，更适合作为翻转判据。
+    """
     wrist = hand_lm.landmark[0]
+    index_mcp = hand_lm.landmark[5]
+    pinky_mcp = hand_lm.landmark[17]
     middle_mcp = hand_lm.landmark[9]
 
-    dx = pinky_mcp.x - thumb_mcp.x
+    ax, ay = index_mcp.x - wrist.x, index_mcp.y - wrist.y
+    bx, by = pinky_mcp.x - wrist.x, pinky_mcp.y - wrist.y
+    cross = ax * by - ay * bx
     scale = max(_norm_dist(wrist, middle_mcp), 0.001)
-    return (dx / scale) * 100.0
+    return (cross / (scale * scale)) * 100.0
+
+
+def alternation_signal(hand_lm) -> float:
+    """手掌轮替/旋前旋后信号（沿用旧函数名，内部改为掌面法向）。"""
+    return palm_normal_signal(hand_lm)
 
 
 def fist_signal(hand_lm, fist_angle_threshold: float = 140.0) -> float:
@@ -393,40 +425,105 @@ def _analyze_speed(durations, thresholds):
     return {"slow_level": level, "speed_ratio": ratio}
 
 
-def _analyze_amplitude(amplitudes):
-    """幅度衰减分级：基准取序列峰值，按前后半段平均判定。
+def _analyze_amplitude(amplitudes, absolute_min=None,
+                       relative_min=(0.9, 0.7)):
+    """幅度衰减分级：相对起始幅度的衰减，可叠加绝对幅度下限。
 
-    - 3 级：前一半平均幅度不足峰值 70%（一开始就衰减）
-    - 2 级：后一半平均幅度不足峰值 70%（中后期明显衰减）
-    - 1 级：后一半平均幅度不足峰值 90%（仅末期轻度衰减）
+    - 3 级：前一半与后一半平均幅度均低于「中度」阈值（一开始就衰减）
+    - 2 级：后一半平均幅度低于「中度」阈值（中后期明显衰减）
+    - 1 级：后一半平均幅度低于「轻度」阈值（仅末期轻度衰减）
+
+    relative_min=(轻度阈值, 中度阈值)，默认 (0.9, 0.7)；拟合后由
+    `AMP_MILD_RATIO` / `AMP_MODERATE_RATIO` 传入 (0.95, 0.5)。
+
+    基准取前两次动作的较大者，而不是全序列峰值：旧实现用全局峰值时，
+    只要最大幅度出现在后半段（幅度变大），前一半相对峰值必然偏小，就会
+    被误判成「一开始就衰减」（3 级）。改用起始幅度后，比值只反映相对
+    起始幅度的变化，单纯幅度增大会得到 0 级。
+
+    absolute_min=(重度阈值, 轻度阈值) 时启用绝对幅度判据：序列幅度**中位数**
+    低于阈值即判为幅度整体偏小（hypometria）。阈值单位与本任务传入的幅度
+    一致（对指为「掌长归一后的拇指-食指张开距离」，正常约 1.0~1.3）。
+    相对判据只能看出"是否越来越小"，看不出"一直就很小"，绝对判据补这一块。
     """
+    mild, moderate = relative_min
     valid = [a for a in amplitudes if a is not None and a > 0]
     if not valid:
         return {"amplitude_decrease": 0}
-    base = float(np.max(valid))
-    if base <= 0:
-        return {"amplitude_decrease": 0}
-    ratios = [a / base for a in valid]
-    n = len(ratios)
-    decrease = 0
-    if n >= 4:
-        half = n // 2
-        first_avg = sum(ratios[:half]) / half
-        last_avg = sum(ratios[half:]) / (n - half)
-        if first_avg < 0.7:
-            decrease = 3
-        elif last_avg < 0.7:
-            decrease = 2
-        elif last_avg < 0.9:
-            decrease = 1
-    return {"amplitude_decrease": decrease}
+    n = len(valid)
+    if n < 4:
+        relative = 0
+    else:
+        base = float(np.max(valid[:2]))
+        relative = 0
+        if base > 0:
+            ratios = [a / base for a in valid]
+            half = n // 2
+            first_avg = sum(ratios[:half]) / half
+            last_avg = sum(ratios[half:]) / (n - half)
+            if last_avg < moderate and first_avg < moderate:
+                relative = 3
+            elif last_avg < moderate:
+                relative = 2
+            elif last_avg < mild:
+                relative = 1
+
+    absolute = 0
+    if absolute_min is not None:
+        severe, mild = absolute_min
+        median_amp = float(np.median(valid))
+        if median_amp < severe:
+            absolute = 3
+        elif median_amp < mild:
+            absolute = 2
+
+    return {"amplitude_decrease": max(relative, absolute)}
 
 
-def _mds_updrs_score(pause_analysis, speed_analysis, amplitude_analysis):
+def _amplitude_ratio(amplitudes) -> Optional[float]:
+    """当前平均幅度相对序列峰值的比例（1.0 表示达到峰值）。"""
+    valid = [a for a in amplitudes if a is not None and a > 0]
+    if not valid:
+        return None
+    peak = float(np.max(valid))
+    if peak <= 0:
+        return None
+    return float(np.mean(valid)) / peak
+
+
+def _running_live_metrics(amplitudes, durations, thresholds,
+                          relative_min=(0.9, 0.7)) -> Dict[str, Any]:
+    """逐帧运行值：与最终评分共用 _analyze_speed/_analyze_amplitude。
+
+    播放器侧栏实时展示幅度与速度变化比，回放结束时的数字与最终
+    评分一致（同一套判定函数、同一份动作记录）。
+    """
+    speed = _analyze_speed(durations, thresholds)
+    ratio = _amplitude_ratio(amplitudes)
+    return {
+        "amplitude": None if ratio is None else round(ratio, 4),
+        "amplitude_decrease_level": _analyze_amplitude(
+            amplitudes, relative_min=relative_min
+        )["amplitude_decrease"],
+        "speed_ratio": round(speed["speed_ratio"], 3),
+        "slow_level": speed["slow_level"],
+    }
+
+
+def _mds_updrs_score(pause_analysis, speed_analysis, amplitude_analysis,
+                     action_count: Optional[int] = None,
+                     min_actions: int = 5):
     total_pauses = pause_analysis["total_pauses"]
     long_freezes = pause_analysis["long_freezes"]
     slow_level = speed_analysis["slow_level"]
     amp_decrease = amplitude_analysis["amplitude_decrease"]
+
+    # 动作数过少时，"首末各 1/3"只剩个位数样本，速度比与幅度衰减会被
+    # 极端值放大（实测 3 次动作算出 0.051 → 4 级）。此时只保留停顿子分。
+    rate_metrics_reliable = action_count is None or action_count >= min_actions
+    if not rate_metrics_reliable:
+        slow_level = 0
+        amp_decrease = 0
 
     if total_pauses == 0:
         pause_sub = 0
@@ -438,9 +535,15 @@ def _mds_updrs_score(pause_analysis, speed_analysis, amplitude_analysis):
         # >5 次停顿，或 3-5 次但存在冻结（freezing）
         pause_sub = 3
 
-    score = math.ceil((pause_sub + slow_level + amp_decrease) / 3.0)
+    # 最终分取三项子分的最大值：任一维度达到某级即说明存在该级损害。
+    # 取均值会把"只有一项明显异常"的情况稀释掉（临床上单维重度即为重度）。
+    score = max(pause_sub, slow_level, amp_decrease)
 
     reasons = []
+    if not rate_metrics_reliable:
+        reasons.append(
+            f"动作数不足 {min_actions} 次，速度与幅度指标不参与评分"
+        )
     if score == 0:
         reasons.append("Normal: No problems detected")
     else:
@@ -470,7 +573,7 @@ _INCOMPLETE_FLAG = "INCOMPLETE"
 
 
 def _build_task_result(score, reasons, action_count, required, pauses,
-                       speed_ratio, amp_decrease):
+                       speed_ratio, amp_decrease, metrics_reliable=True):
     complete = action_count >= required
     return {
         "status": "COMPLETE" if complete else _INCOMPLETE_FLAG,
@@ -481,6 +584,8 @@ def _build_task_result(score, reasons, action_count, required, pauses,
         "pauses": pauses,
         "speed_ratio": round(speed_ratio, 3),
         "amplitude_decrease_level": amp_decrease,
+        # False 表示动作数太少、速度与幅度子分未参与评分（只保留停顿子分）
+        "rate_metrics_reliable": metrics_reliable,
     }
 
 
@@ -627,11 +732,36 @@ class HandMotionModule(InferenceModule):
     # ===== MediaPipe Hands 检测参数 =====
 
     # 手部检测置信度阈值（首次检测到手的最低置信度）
-    MIN_DETECTION_CONFIDENCE = 0.60
+    # 实测：0.60 时 46px 的小手（远距离/暗背景）检出率仅 16%，降到 0.40 后可
+    # 到 39%，而近距清晰样本（检出率 97%）无退化。
+    MIN_DETECTION_CONFIDENCE = 0.40
     # 手部跟踪置信度阈值（后续帧沿用已有手的最低置信度）
-    MIN_TRACKING_CONFIDENCE = 0.60
+    MIN_TRACKING_CONFIDENCE = 0.40
     # 模型复杂度：0=轻量（快/精度低），1=完整（慢/精度高）
     MODEL_COMPLEXITY = 1
+
+    # ===== 动态 ROI（Pose 引导）=====
+    # "pose"：先用 Pose 在整幅画面定位手部，再按手框裁剪后送 Hands，
+    #         框逐帧跟随手部移动；Pose 找不到手时自动回退固定 crop_region。
+    # "fixed"：始终使用固定 crop_region（旧行为）。
+    # 实测：固定 480² 框内手仅 46px，轮替段检出率 16%；改为 Pose 跟随
+    # 后同一段检出率接近 100%。
+    HAND_ROI_MODE = "pose"
+    POSE_MODEL_COMPLEXITY = 1
+    POSE_MIN_DETECTION_CONFIDENCE = 0.5
+    POSE_MIN_TRACKING_CONFIDENCE = 0.5
+    POSE_MIN_VISIBILITY = 0.5
+    # 手部框外扩倍数：Pose 的四点（腕/小指MCP/食指MCP/拇指）只覆盖掌部，
+    # 五指会伸出框外；外扩不足会把手指裁掉，Hands 反而判废。
+    ROI_PADDING = 3.2
+    # 框心沿"腕→中指MCP"方向平移的比例（0.6 约为半个掌长，覆盖手指）
+    ROI_CENTER_SHIFT = 0.6
+    # 外接框最小跨度（像素），避免退化框
+    ROI_MIN_SPAN = 40.0
+    # 裁剪框最小边长（像素），过小则视为定位失败
+    ROI_MIN_SIDE = 64
+    # Pose 手部关键点：腕、小指 MCP、食指 MCP、拇指
+    POSE_HAND_INDICES = {"left": (15, 17, 19, 21), "right": (16, 18, 20, 22)}
 
     # ===== 对指（Duizhi）参数 =====
 
@@ -643,21 +773,48 @@ class HandMotionModule(InferenceModule):
     # 食指伸展判定角度：食指伸直（关节角 > 60°）时对指信号才有效，
     # 避免握拳等其他手势干扰对指检测
     INDEX_EXTENSION_ANGLE = 60.0
+    # 对指的绝对幅度判据（单位：掌长归一后的拇指-食指张开距离）。
+    # 正常张开约 1.0~1.3；序列幅度中位数低于「重度」判 3 级、低于「轻度」判 2 级。
+    # 相对判据只能看出"越来越小"，看不出"一直很小"，这里补的是后者。
+    # 取值保守：目前两期样本的中位数为 1.12~1.29，不会触发。
+    OPP_ABSOLUTE_AMPLITUDE = (0.45, 0.70)
+    # 幅度相对衰减阈值（拟合值）：后一半 < 0.5 → 2 级，前后半均 < 0.5 → 3 级，
+    # 后一半 < 0.95 → 1 级。
+    AMP_MILD_RATIO = 0.95
+    AMP_MODERATE_RATIO = 0.5
+    # ===== 绝对严重度（动作频率）=====
+    # 健康成人常见频率（Hz）；亏损 deficit = max(0, 1 - rate/ref)。
+    # 该项补的是「整体做得慢」，相对指标看不出这一点。
+    ABSOLUTE_RATE_REFERENCE = {
+        "finger_opposition": 2.5,
+        "fist_clenching": 2.0,
+        "hand_alternation": 1.6,
+    }
+    # 频率亏损分级阈值（拟合得到：30 段上与相对评分取较大，MAE 0.57→0.33）
+    ABSOLUTE_RATE_CUTS = (0.10, 0.35, 0.80)
+    # 动作数低于该值时，速度变化比与幅度递减无法可靠估计（"首末各 1/3"
+    # 只剩个位数样本），这类子分强制为 0 并标记指标不可靠。
+    MIN_ACTIONS_FOR_RATE_METRICS = 5
     # 对指两次计数之间的最小间隔（秒），防止快速抖动/噪声重复计数
     DEBOUNCE_DUIZHI = 0.2
 
     # ===== 轮替（Lunti）参数 =====
 
-    # 轮替信号阈值：小指-拇指 x 距离（相对腕-中指距离归一化）×100，
-    # > +8 视为手掌朝上、< -8 视为手掌朝下（翻转一次计一次）
-    LUNTI_SIGNAL_THRESHOLD = 8.0
-    # 轮替信号最小原始 x 差（归一化坐标）：小指与拇指的 x 差小于此值
-    # 时判定方向无意义（如握拳/手部直立），信号置 0 不参与翻转判断
-    LUNTI_MIN_RAW_DX = 0.002
+    # 轮替信号阈值：掌面法向 z 分量（相对掌长平方归一化）×100，
+    # > +40 视为一种掌心朝向、< -40 视为相反的掌心朝向（翻转一次计一次）。
+    # 该信号在手心正对相机时天然处于 ±70~130 量级，原 8.0 相当于"跨过
+    # 零点就算换向"，噪声尖峰会被计为翻转，故按实际量级的 40% 左右设定。
+    LUNTI_SIGNAL_THRESHOLD = 40.0
+    # 轮替信号绝对值上限：关键点退化时归一化分母趋小，会产生数百的畸形值
+    # （实测出现 -4000），超过此值的帧判为无效、不参与翻转与计数。
+    ALT_SIGNAL_MAX = 250.0
     # 轮替两次计数之间的最小间隔（秒）
     DEBOUNCE_LUNTI = 0.2
     # 轮替方向需连续保持该时长（秒）才确认有效，防止静止手信号
-    # 抖动穿越阈值被误计为翻转（值越小越灵敏、误检越多）
+    # 抖动穿越阈值被误计为翻转（值越小越灵敏、误检越多）。
+    # 实测：开期（症状改善、动作更快）半周期在阈值外的停留中位数只有
+    # 0.03~0.10 s，取 0.18 s 会一次都确认不了（计数为 0）；0.06 s（约 2 帧）
+    # 时两期计数都落在合理区间（开期 10/15 次，关期 6/7 次）。
     ALT_MIN_DIRECTION_TIME = 0.06
 
     # ===== 握拳（Woquan）检测参数 =====
@@ -893,15 +1050,20 @@ class HandMotionModule(InferenceModule):
         才视为有效，避免静止手被误计。
         """
         alt_sig = alternation_signal(hand_lm)
+        # 关键点退化会让"掌宽归一化"的分母趋小，产生数百甚至上千的畸形值。
+        # 这类帧不参与方向判定、不参与计数，也不记录为当前信号。
+        if not math.isfinite(alt_sig) or abs(alt_sig) > self.ALT_SIGNAL_MAX:
+            st["alt"]["last_signal"] = None
+            st["alt"]["cur_sign"] = 0
+            st["alt"]["same_dir_time"] = 0.0
+            return
         st["alt"]["last_signal"] = float(alt_sig)
-        raw_dx = abs(hand_lm.landmark[17].x - hand_lm.landmark[2].x)
-        if raw_dx < self.LUNTI_MIN_RAW_DX:
-            cur_sign = 0
-        else:
-            cur_sign = (
-                1 if alt_sig > self.LUNTI_SIGNAL_THRESHOLD
-                else (-1 if alt_sig < -self.LUNTI_SIGNAL_THRESHOLD else 0)
-            )
+        # 掌面法向已按掌长归一化，且 edge-on（贴侧面）时自然趋近 0，
+        # 不再需要额外的 raw_dx 门控。
+        cur_sign = (
+            1 if alt_sig > self.LUNTI_SIGNAL_THRESHOLD
+            else (-1 if alt_sig < -self.LUNTI_SIGNAL_THRESHOLD else 0)
+        )
         as_ = st["alt"]
         last_frame = as_.get("last_frame_time")
         dt = max(0.0, now - last_frame) if last_frame is not None else 0.0
@@ -1006,6 +1168,20 @@ class HandMotionModule(InferenceModule):
         if event is not None:
             st["amp_fist"].append(event.amplitude)
 
+    def _absolute_rate_level(self, task_name: str, action_count: int,
+                             duration_s: float):
+        """按绝对动作频率给出 0-3 级严重度，返回 (等级, 频率)。"""
+        ref = self.ABSOLUTE_RATE_REFERENCE.get(task_name)
+        if not ref or duration_s <= 0 or action_count <= 0:
+            return 0, 0.0
+        rate = action_count / duration_s
+        deficit = max(0.0, 1.0 - rate / ref)
+        level = 0
+        for index, cut in enumerate(self.ABSOLUTE_RATE_CUTS):
+            if deficit >= cut:
+                level = index + 1
+        return min(level, 3), rate
+
     def _score_hand_state(
         self,
         st: Dict[str, Any],
@@ -1037,6 +1213,148 @@ class HandMotionModule(InferenceModule):
 
         return tasks, warnings
 
+    # ------------------------------------------------------------------
+    # 检测辅助：handedness 稳定化 / Pose 引导的动态 ROI
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _stable_hand_label(label_track, track_key, handedness, index) -> str:
+        """handedness 翻转抑制：连续 3 帧同标签才切换。
+
+        握拳时手掌朝向变化会让 MediaPipe 的 handedness 在帧间抖动，
+        若不抑制会把一只手拆成左右两只。固定裁剪时代码按手序号跟踪；
+        动态 ROI 时每框只有一只手，不走这里。
+        """
+        raw_label = _mirror_label(handedness, index)
+        if track_key not in label_track:
+            label_track[track_key] = {
+                "label": None, "candidate": None, "count": 0,
+            }
+        track = label_track[track_key]
+        if raw_label == track["candidate"]:
+            track["count"] += 1
+        else:
+            track["candidate"] = raw_label
+            track["count"] = 1
+        if track["label"] is None:
+            track["label"] = raw_label
+        elif track["count"] >= 3 and track["label"] != raw_label:
+            track["label"] = raw_label
+        return track["label"]
+
+    def _pose_hand_box(
+        self, pose_result, pose_side: str, frame_w: int, frame_h: int,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """由 Pose 的手部关键点推导一个正方形手部裁剪框。"""
+        landmarks = getattr(pose_result, "pose_landmarks", None)
+        if landmarks is None:
+            return None
+        points = landmarks.landmark
+        indices = self.POSE_HAND_INDICES[pose_side]
+        if max(float(points[i].visibility or 0.0) for i in indices) < (
+            self.POSE_MIN_VISIBILITY
+        ):
+            return None
+        xs = [float(points[i].x) * frame_w for i in indices]
+        ys = [float(points[i].y) * frame_h for i in indices]
+        span = max(max(xs) - min(xs), max(ys) - min(ys), self.ROI_MIN_SPAN)
+        span *= self.ROI_PADDING
+        # 四点框偏掌心一侧，手指会伸出框外；沿腕→中指方向平移框心
+        wrist = points[0]
+        middle = points[9]
+        shift_x = (
+            (float(middle.x) - float(wrist.x)) * frame_w * self.ROI_CENTER_SHIFT
+        )
+        shift_y = (
+            (float(middle.y) - float(wrist.y)) * frame_h * self.ROI_CENTER_SHIFT
+        )
+        center_x = (min(xs) + max(xs)) / 2.0 + shift_x
+        center_y = (min(ys) + max(ys)) / 2.0 + shift_y
+        x0 = int(round(max(0.0, center_x - span / 2.0)))
+        y0 = int(round(max(0.0, center_y - span / 2.0)))
+        x1 = int(round(min(float(frame_w), center_x + span / 2.0)))
+        y1 = int(round(min(float(frame_h), center_y + span / 2.0)))
+        if x1 - x0 < self.ROI_MIN_SIDE or y1 - y0 < self.ROI_MIN_SIDE:
+            return None
+        return (x0, y0, x1 - x0, y1 - y0)
+
+    def _fixed_crop(
+        self,
+        fallback_region: Optional[Tuple[int, int, int, int]],
+        frame_shape,
+    ) -> Tuple[int, int, int, int]:
+        """固定裁剪框（未配置时取整幅画面）。"""
+        frame_h, frame_w = frame_shape[:2]
+        if not fallback_region:
+            return (0, 0, frame_w, frame_h)
+        cx, cy, cw, ch = fallback_region
+        if cx >= frame_w or cy >= frame_h:
+            raise ValueError(
+                "crop_region 的起点超出视频画面："
+                f"区域=({cx}, {cy}, {cw}, {ch})，"
+                f"画面={frame_w}x{frame_h}"
+            )
+        cw = min(cw, frame_w - cx)
+        ch = min(ch, frame_h - cy)
+        return (cx, cy, cw, ch)
+
+    def _pose_crops(
+        self, pose_result, frame_shape,
+    ) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+        """Pose 定位出的左右手紧裁剪框，附带已知侧别。
+
+        侧别直接作为标签：实测 Pose 的左右命名与模块标签一致，而单臂紧
+        裁剪下 Hands 的 handedness 会抖动，不能作为依据。
+        """
+        frame_h, frame_w = frame_shape[:2]
+        crops: List[Tuple[str, Tuple[int, int, int, int]]] = []
+        for pose_side, label in (("left", "Left"), ("right", "Right")):
+            box = self._pose_hand_box(
+                pose_result, pose_side, frame_w, frame_h
+            )
+            if box is not None:
+                crops.append((label, box))
+        return crops
+
+    def _live_hand_metrics(self, st: Dict[str, Any]) -> Dict[str, Any]:
+        """侧栏实时指标：各任务累计到当前时刻的幅度与速度变化比。
+
+        只在与最终评分相同的记录上做累加重算，因此回放结束时的数值
+        与评分表一致。
+        """
+        opp_records = st["opp"]["records"]
+        alt_records = st["alt"]["records"]
+        fist_records = st["fist"].action_records
+        return {
+            "finger_opposition": _running_live_metrics(
+                st["amp_opp"],
+                [
+                    opp_records[i]["end_time"] - opp_records[i - 1]["end_time"]
+                    for i in range(1, len(opp_records))
+                ],
+                SPEED_THRESHOLDS_DUIZHI,
+                (self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+            ),
+            "hand_alternation": _running_live_metrics(
+                st["amp_alt"],
+                [
+                    alt_records[i]["time"] - alt_records[i - 1]["time"]
+                    for i in range(1, len(alt_records))
+                ],
+                SPEED_THRESHOLDS_LUNTI,
+                (self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+            ),
+            "fist_clenching": _running_live_metrics(
+                st["amp_fist"],
+                [
+                    fist_records[i].timestamp - fist_records[i - 1].timestamp
+                    for i in range(1, len(fist_records))
+                ],
+                SPEED_THRESHOLDS_WOQUAN,
+                (self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+            ),
+        }
+
     def _score_opposition(
         self,
         st: Dict[str, Any],
@@ -1055,14 +1373,23 @@ class HandMotionModule(InferenceModule):
             for i in range(1, len(opp_records))
         ]
         opp_speed = _analyze_speed(opp_durations, SPEED_THRESHOLDS_DUIZHI)
-        opp_amp = _analyze_amplitude(st["amp_opp"])
+        opp_amp = _analyze_amplitude(
+            st["amp_opp"],
+            absolute_min=self.OPP_ABSOLUTE_AMPLITUDE,
+            relative_min=(self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+        )
         opp_score, opp_reasons = _mds_updrs_score(
             opp_pause, opp_speed, opp_amp,
+            action_count=opp_count,
+            min_actions=self.MIN_ACTIONS_FOR_RATE_METRICS,
         )
         tasks["finger_opposition"][hl.lower()] = _build_task_result(
             opp_score, opp_reasons, opp_count,
             self.REQUIRED_ACTIONS, opp_pause["total_pauses"],
             opp_speed["speed_ratio"], opp_amp["amplitude_decrease"],
+            metrics_reliable=(
+                opp_count >= self.MIN_ACTIONS_FOR_RATE_METRICS
+            ),
         )
         if opp_count < self.REQUIRED_ACTIONS:
             warnings.append(
@@ -1089,14 +1416,22 @@ class HandMotionModule(InferenceModule):
             for i in range(1, len(alt_records))
         ]
         alt_speed = _analyze_speed(alt_durations, SPEED_THRESHOLDS_LUNTI)
-        alt_amp = _analyze_amplitude(st["amp_alt"])
+        alt_amp = _analyze_amplitude(
+            st["amp_alt"],
+            relative_min=(self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+        )
         alt_score, alt_reasons = _mds_updrs_score(
             alt_pause, alt_speed, alt_amp,
+            action_count=alt_count,
+            min_actions=self.MIN_ACTIONS_FOR_RATE_METRICS,
         )
         tasks["hand_alternation"][hl.lower()] = _build_task_result(
             alt_score, alt_reasons, alt_count,
             self.REQUIRED_ACTIONS, alt_pause["total_pauses"],
             alt_speed["speed_ratio"], alt_amp["amplitude_decrease"],
+            metrics_reliable=(
+                alt_count >= self.MIN_ACTIONS_FOR_RATE_METRICS
+            ),
         )
         if alt_count < self.REQUIRED_ACTIONS:
             warnings.append(
@@ -1124,14 +1459,22 @@ class HandMotionModule(InferenceModule):
             for i in range(1, len(fist_records))
         ]
         fist_speed = _analyze_speed(fist_durations, SPEED_THRESHOLDS_WOQUAN)
-        fist_amp = _analyze_amplitude(st["amp_fist"])
+        fist_amp = _analyze_amplitude(
+            st["amp_fist"],
+            relative_min=(self.AMP_MILD_RATIO, self.AMP_MODERATE_RATIO),
+        )
         fist_score, fist_reasons = _mds_updrs_score(
             fist_pause, fist_speed, fist_amp,
+            action_count=fist_count,
+            min_actions=self.MIN_ACTIONS_FOR_RATE_METRICS,
         )
         tasks["fist_clenching"][hl.lower()] = _build_task_result(
             fist_score, fist_reasons, fist_count,
             self.REQUIRED_ACTIONS, fist_pause["total_pauses"],
             fist_speed["speed_ratio"], fist_amp["amplitude_decrease"],
+            metrics_reliable=(
+                fist_count >= self.MIN_ACTIONS_FOR_RATE_METRICS
+            ),
         )
         if fist_count < self.REQUIRED_ACTIONS:
             warnings.append(
@@ -1290,12 +1633,24 @@ class HandMotionModule(InferenceModule):
             model_complexity=self.MODEL_COMPLEXITY,
         )
 
+        # ---- MediaPipe Pose（仅用于动态 ROI 定位手部） ----
+        pose_model = None
+        if self.HAND_ROI_MODE == "pose":
+            pose_model = mp.solutions.pose.Pose(
+                static_image_mode=False,
+                model_complexity=self.POSE_MODEL_COMPLEXITY,
+                min_detection_confidence=self.POSE_MIN_DETECTION_CONFIDENCE,
+                min_tracking_confidence=self.POSE_MIN_TRACKING_CONFIDENCE,
+            )
+
         # ---- annotated video output ----
         output_dir = self._output_dir(request)
         annotated_video_dir = output_dir / "videos"
         video_writers: Dict[str, Any] = {}
         annotated_video_paths: Dict[str, Path] = {}
         video_telemetry: Dict[str, List[Dict[str, Any]]] = {}
+        # 每个分段最近一次写入的实时指标，用于仅在变化时记录
+        last_live_metrics: Dict[str, Any] = {}
         input_stem = Path(str(video_files[0].path)).stem
 
         # ---- 分段模式：可选分段清单（参考整体姿态） ----
@@ -1406,73 +1761,80 @@ class HandMotionModule(InferenceModule):
                 for seg_key in active_keys:
                     _ensure_state(seg_key)
 
-                # 裁剪区域仅用于检测与评分；标注视频保留完整画面
-                if crop_region:
-                    cx, cy, cw, ch = crop_region
-                    frame_h, frame_w = full_color.shape[:2]
-                    if cx >= frame_w or cy >= frame_h:
-                        raise ValueError(
-                            "crop_region 的起点超出视频画面："
-                            f"区域=({cx}, {cy}, {cw}, {ch})，"
-                            f"画面={frame_w}x{frame_h}"
-                        )
-                    cw = min(cw, frame_w - cx)
-                    ch = min(ch, frame_h - cy)
+                # ---- 检测：固定裁剪优先，检不到才用 Pose 动态 ROI ----
+                detected_hands: set = set()
+                hand_landmarks: Dict[str, Any] = {}
+                hand_boxes: Dict[str, Tuple[int, int, int, int]] = {}
+
+                def _process_crop(known_side, box, group_index):
+                    """在一个裁剪框里跑 Hands 并更新状态。
+
+                    返回 True 表示本帧至少检出一只手。
+                    """
+                    cx, cy, cw, ch = box
                     color_image = full_color[cy:cy + ch, cx:cx + cw]
-                else:
-                    cx = cy = 0
-                    cw, ch = full_color.shape[1], full_color.shape[0]
-                    color_image = full_color
-
-                if is_rgb:
-                    rgb = (
-                        color_image
-                        if color_image.flags.c_contiguous
-                        else np.ascontiguousarray(color_image)
-                    )
-                else:
-                    rgb = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
-                rgb.flags.writeable = False
-                mp_result = hands.process(rgb)
-                rgb.flags.writeable = True
-
-                detected_hands = set()
-
-                if mp_result.multi_hand_landmarks and mp_result.multi_handedness:
-                    for i, hand_lm in enumerate(mp_result.multi_hand_landmarks):
-                        raw_label = _mirror_label(
-                            mp_result.multi_handedness, i
+                    if is_rgb:
+                        rgb = (
+                            color_image
+                            if color_image.flags.c_contiguous
+                            else np.ascontiguousarray(color_image)
                         )
-                        # handedness 翻转抑制：连续 3 帧同标签才切换，
-                        # 防止握拳时手掌朝向变化导致标签抖动、动作被拆分
-                        label_track = states[active_keys[0]]["label_track"]
-                        if i not in label_track:
-                            label_track[i] = {
-                                "label": None, "candidate": None, "count": 0,
-                            }
-                        track = label_track[i]
-                        if raw_label == track["candidate"]:
-                            track["count"] += 1
+                    else:
+                        rgb = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
+                    rgb.flags.writeable = False
+                    mp_result = hands.process(rgb)
+                    rgb.flags.writeable = True
+                    if not (
+                        mp_result.multi_hand_landmarks
+                        and mp_result.multi_handedness
+                    ):
+                        return False
+                    found = False
+                    for i, hand_lm in enumerate(mp_result.multi_hand_landmarks):
+                        if known_side is not None:
+                            # Pose 已针对该侧定位裁剪框，标签直接用侧别：
+                            # 单臂紧裁剪下 handedness 会抖动，不能作为依据
+                            hl = known_side
                         else:
-                            track["candidate"] = raw_label
-                            track["count"] = 1
-                        if track["label"] is None:
-                            track["label"] = raw_label
-                        elif (
-                            track["count"] >= 3
-                            and track["label"] != raw_label
-                        ):
-                            track["label"] = raw_label
-                        hl = track["label"]
+                            hl = self._stable_hand_label(
+                                states[active_keys[0]]["label_track"],
+                                (group_index, i),
+                                mp_result.multi_handedness,
+                                i,
+                            )
+                        if hl in detected_hands:
+                            continue
                         detected_hands.add(hl)
-                        now = timestamp
+                        hand_landmarks[hl] = hand_lm
+                        hand_boxes[hl] = (cx, cy, cw, ch)
+                        found = True
                         # 同一帧喂给所有活动分段（不重叠时最多一个）
                         for seg_key in active_keys:
                             st = states[seg_key][hl]
                             self._update_hand_state(
-                                st, hand_lm, now,
+                                st, hand_lm, timestamp,
                                 task_type=seg_task_types.get(seg_key),
                             )
+                    return found
+
+                fixed_crop = self._fixed_crop(crop_region, full_color.shape)
+                _process_crop(None, fixed_crop, 0)
+
+                # 固定裁剪一无所获时才启用 Pose：好样本上省掉一次整帧推理
+                if not detected_hands and pose_model is not None:
+                    pose_rgb = (
+                        full_color if is_rgb
+                        else cv2.cvtColor(full_color, cv2.COLOR_BGR2RGB)
+                    )
+                    if not pose_rgb.flags.c_contiguous:
+                        pose_rgb = np.ascontiguousarray(pose_rgb)
+                    pose_rgb.flags.writeable = False
+                    pose_result = pose_model.process(pose_rgb)
+                    pose_rgb.flags.writeable = True
+                    for group_index, (known_side, box) in enumerate(
+                        self._pose_crops(pose_result, full_color.shape), start=1
+                    ):
+                        _process_crop(known_side, box, group_index)
 
                 for seg_key in active_keys:
                     for hl in ("Left", "Right"):
@@ -1517,14 +1879,13 @@ class HandMotionModule(InferenceModule):
                         if not is_rgb
                         else cv2.cvtColor(full_color, cv2.COLOR_RGB2BGR)
                     )
-                    if mp_result.multi_hand_landmarks:
-                        # 骨架直接在裁剪区域切片上绘制（视图写入，零拷贝）
-                        roi_view = annotated[cy:cy + ch, cx:cx + cw]
-                        for i, hand_lm in enumerate(
-                            mp_result.multi_hand_landmarks
-                        ):
-                            hl = _mirror_label(mp_result.multi_handedness, i)
-                            draw_hand_skeleton(roi_view, hand_lm.landmark)
+                    # 骨架画在各自裁剪框的视图上（landmark 是相对该框归一化的）
+                    for hl, hand_lm in hand_landmarks.items():
+                        bx, by, bw, bh = hand_boxes[hl]
+                        draw_hand_skeleton(
+                            annotated[by:by + bh, bx:bx + bw],
+                            hand_lm.landmark,
+                        )
                     # 仅保留动作骨架。动作名称、计数、状态与评分由前端
                     # 播放器侧栏展示，避免文字遮挡患者动作画面。
                     seg_meta = next(
@@ -1537,8 +1898,12 @@ class HandMotionModule(InferenceModule):
                         else timestamp - float(first_frame_ts or timestamp)
                     )
                     telemetry_hands: Dict[str, Any] = {}
+                    live_metrics: Dict[str, Any] = {}
                     for hand_label in ("Left", "Right"):
                         hand_state = states[video_seg_key][hand_label]
+                        live_metrics[hand_label.lower()] = (
+                            self._live_hand_metrics(hand_state)
+                        )
                         telemetry_hands[hand_label.lower()] = {
                             "detected": hand_label in detected_hands,
                             "finger_opposition": {
@@ -1563,11 +1928,19 @@ class HandMotionModule(InferenceModule):
                                 "signal": hand_state.get("last_valid_signal"),
                             },
                         }
-                    video_telemetry.setdefault(video_seg_key, []).append({
+                    frame_telemetry: Dict[str, Any] = {
                         "frame_index": len(video_telemetry.get(video_seg_key, [])) + 1,
                         "time_s": max(0.0, local_time),
                         "hands": telemetry_hands,
-                    })
+                    }
+                    # 幅度与速度变化比只在动作完成时变化，逐帧重复会成倍放大
+                    # 结果 JSON；仅在变化时写入，前端向前回溯最近一条即可。
+                    if live_metrics != last_live_metrics.get(video_seg_key):
+                        frame_telemetry["metrics"] = {"hands": live_metrics}
+                        last_live_metrics[video_seg_key] = live_metrics
+                    video_telemetry.setdefault(video_seg_key, []).append(
+                        frame_telemetry
+                    )
                     video_writer.write(annotated)
 
                 if progress and frame_idx % 30 == 0:
@@ -1603,6 +1976,27 @@ class HandMotionModule(InferenceModule):
                         if side_result:
                             seg_tasks[task_name][hl.lower()] = side_result
                     warnings.extend(hand_warnings)
+                # 绝对严重度：频率过低时抬高总分（与相对子分取较大）
+                duration_s = 0.0
+                tele = video_telemetry.get(seg_key) or []
+                if tele:
+                    duration_s = float(tele[-1]["time_s"])
+                for task_name, sides in seg_tasks.items():
+                    for side_name, side_result in sides.items():
+                        level, rate = self._absolute_rate_level(
+                            task_name,
+                            side_result.get("detected_actions") or 0,
+                            duration_s,
+                        )
+                        side_result["rate_hz"] = round(rate, 3)
+                        side_result["absolute_rate_level"] = level
+                        if level > (side_result.get("score") or 0):
+                            side_result["score"] = level
+                            side_result.setdefault("reasons", []).append(
+                                f"动作频率 {rate:.2f} Hz 低于参考 "
+                                f"{self.ABSOLUTE_RATE_REFERENCE[task_name]:.1f} Hz"
+                                f" → {level} 级"
+                            )
                 results[seg_key] = seg_tasks
 
             quality = {"total_frames": frame_idx, "fps": fps}
@@ -1743,5 +2137,7 @@ class HandMotionModule(InferenceModule):
                 writer.close()
             cleanup()
             hands.close()
+            if pose_model is not None:
+                pose_model.close()
 
         raise RuntimeError("unreachable")

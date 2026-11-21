@@ -40,7 +40,29 @@ from app.schemas.modules import (
 
 logger = logging.getLogger(__name__)
 
-SPEED_THRESHOLDS = [0.9, 0.8, 0.6, 0.4]
+# 速度阶梯（末 1/3 平均速度 / 首 1/3 平均速度），由 30 个分段与院士标准
+# 评分联合拟合得到（约束：首档 ≤0.95、末档 ≥0.2、跨度 ≥0.3），整体 MAE 0.93→0.57。
+SPEED_THRESHOLDS_TOE = [0.95, 0.9, 0.7, 0.6]
+SPEED_THRESHOLDS_AGILITY = [0.95, 0.4, 0.3, 0.2]
+SPEED_THRESHOLDS = SPEED_THRESHOLDS_TOE  # 兼容旧引用
+# 幅度相对衰减阈值（拟合值）：后一半 < 0.5 → 2 级，前后半均 < 0.5 → 3 级，
+# 后一半 < 0.95 → 1 级。
+AMP_MILD_RATIO = 0.95
+AMP_MODERATE_RATIO = 0.5
+# 动作数低于该值时速度/幅度子分不可靠（与手部模块一致）
+MIN_ACTIONS_FOR_RATE_METRICS = 5
+
+# ===== 绝对严重度（动作频率）=====
+ABSOLUTE_RATE_REFERENCE = {
+    "toe_tapping": 2.4,
+    "leg_agility": 1.6,
+}
+ABSOLUTE_RATE_CUTS = (0.10, 0.35, 0.80)
+
+TASK_SPEED_THRESHOLDS = {
+    "toe_tapping": SPEED_THRESHOLDS_TOE,
+    "leg_agility": SPEED_THRESHOLDS_AGILITY,
+}
 _INCOMPLETE_FLAG = "INCOMPLETE"
 LEG_TASK_TYPES = frozenset({"toe_tapping", "leg_agility"})
 
@@ -208,7 +230,8 @@ def _analyze_pauses(records: List[Dict], pause_threshold: float,
     return {"total_pauses": total, "long_freezes": freezes}
 
 
-def _analyze_speed(records: List[Dict]) -> Dict:
+def _analyze_speed(records: List[Dict],
+                   thresholds=None) -> Dict:
     """速度变化比：首 1/3 平均速度 vs 末 1/3 平均速度。"""
     if len(records) < 2:
         return {"slow_level": 0, "speed_ratio": 1.0}
@@ -224,47 +247,102 @@ def _analyze_speed(records: List[Dict]) -> Dict:
     last_avg = sum(speeds[-third:]) / third
     ratio = last_avg / first_avg if first_avg > 0 else 1.0
     level = 0
-    for i, t in enumerate(SPEED_THRESHOLDS):
+    for i, t in enumerate(thresholds or SPEED_THRESHOLDS_TOE):
         if ratio < t:
             level = i + 1
     return {"slow_level": level, "speed_ratio": ratio}
 
 
-def _analyze_amplitude(amplitudes: List[float]) -> Dict:
-    """幅度衰减分级：基准取序列峰值，按前后半段平均判定。
+def _analyze_amplitude(amplitudes: List[float],
+                       absolute_min=None,
+                       relative_min=(0.9, 0.7)) -> Dict:
+    """幅度衰减分级：以**起始幅度**为基准，按前后半段平均判定。
 
-    - 3 级：前一半平均幅度不足峰值 70%（一开始就衰减）
-    - 2 级：后一半平均幅度不足峰值 70%（中后期明显衰减）
-    - 1 级：后一半平均幅度不足峰值 90%（仅末期轻度衰减）
+    - 3 级：前一半平均幅度不足起始幅度 70%（一开始就衰减）
+    - 2 级：后一半平均幅度不足起始幅度 70%（中后期明显衰减）
+    - 1 级：后一半平均幅度不足起始幅度 90%（仅末期轻度衰减）
+
+    基准取前两次动作的较大者，而不是全序列峰值：旧实现用全局峰值时，
+    只要最大幅度出现在后半段（幅度变大），前一半相对峰值必然偏小，就会
+    被误判成「一开始就衰减」（3 级）。与手部模块口径一致。
     """
+    mild, moderate = relative_min
     valid = [a for a in amplitudes if a is not None and a > 0]
     if not valid:
         return {"amplitude_decrease": 0}
-    base = float(np.max(valid))
-    if base <= 0:
-        return {"amplitude_decrease": 0}
-    ratios = [a / base for a in valid]
-    n = len(ratios)
-    decrease = 0
+    n = len(valid)
+    relative = 0
     if n >= 4:
-        half = n // 2
-        first_avg = sum(ratios[:half]) / half
-        last_avg = sum(ratios[half:]) / (n - half)
-        if first_avg < 0.7:
-            decrease = 3
-        elif last_avg < 0.7:
-            decrease = 2
-        elif last_avg < 0.9:
-            decrease = 1
-    return {"amplitude_decrease": decrease}
+        base = float(np.max(valid[:2]))
+        if base > 0:
+            ratios = [a / base for a in valid]
+            half = n // 2
+            first_avg = sum(ratios[:half]) / half
+            last_avg = sum(ratios[half:]) / (n - half)
+            if last_avg < moderate and first_avg < moderate:
+                relative = 3
+            elif last_avg < moderate:
+                relative = 2
+            elif last_avg < mild:
+                relative = 1
+
+    absolute = 0
+    if absolute_min is not None:
+        severe, mild = absolute_min
+        median_amp = float(np.median(valid))
+        if median_amp < severe:
+            absolute = 3
+        elif median_amp < mild:
+            absolute = 2
+    return {"amplitude_decrease": max(relative, absolute)}
+
+
+def _amplitude_ratio(amplitudes: List[float]) -> Optional[float]:
+    """当前平均幅度相对序列峰值的比例（1.0 表示达到峰值）。"""
+    valid = [a for a in amplitudes if a is not None and a > 0]
+    if not valid:
+        return None
+    peak = float(np.max(valid))
+    if peak <= 0:
+        return None
+    return float(np.mean(valid)) / peak
+
+
+def _running_live_metrics(records: List[Dict],
+                          amplitudes: List[float],
+                          thresholds=None,
+                          relative_min=(0.9, 0.7)) -> Dict[str, Any]:
+    """逐帧运行值：与最终评分共用 _analyze_speed/_analyze_amplitude。
+
+    播放器侧栏实时展示幅度与速度变化比，回放结束时的数字与最终
+    评分一致（同一套判定函数、同一份动作记录）。
+    """
+    speed = _analyze_speed(records, thresholds)
+    ratio = _amplitude_ratio(amplitudes)
+    return {
+        "amplitude": None if ratio is None else round(ratio, 4),
+        "amplitude_decrease_level": _analyze_amplitude(
+            amplitudes, relative_min=relative_min
+        )["amplitude_decrease"],
+        "speed_ratio": round(speed["speed_ratio"], 3),
+        "slow_level": speed["slow_level"],
+    }
 
 
 def _mds_updrs_score(pause_analysis: Dict, speed_analysis: Dict,
-                     amplitude_analysis: Dict) -> Tuple[int, List[str]]:
+                     amplitude_analysis: Dict,
+                     action_count: Optional[int] = None,
+                     min_actions: int = 5) -> Tuple[int, List[str]]:
     total_pauses = pause_analysis["total_pauses"]
     long_freezes = pause_analysis["long_freezes"]
     slow_level = speed_analysis["slow_level"]
     amp_decrease = amplitude_analysis["amplitude_decrease"]
+
+    # 动作数过少时速度/幅度子分不可靠，强制为 0（与手部模块一致）
+    rate_metrics_reliable = action_count is None or action_count >= min_actions
+    if not rate_metrics_reliable:
+        slow_level = 0
+        amp_decrease = 0
 
     if total_pauses == 0:
         pause_sub = 0
@@ -276,9 +354,14 @@ def _mds_updrs_score(pause_analysis: Dict, speed_analysis: Dict,
         # >5 次停顿，或 3-5 次但存在冻结（freezing）
         pause_sub = 3
 
-    score = math.ceil((pause_sub + slow_level + amp_decrease) / 3.0)
+    # 取三项子分最大值（与手部模块口径一致）
+    score = max(pause_sub, slow_level, amp_decrease)
 
     reasons: List[str] = []
+    if not rate_metrics_reliable:
+        reasons.append(
+            f"动作数不足 {min_actions} 次，速度与幅度指标不参与评分"
+        )
     if score == 0:
         reasons.append("Normal: No problems detected")
     else:
@@ -305,7 +388,8 @@ def _mds_updrs_score(pause_analysis: Dict, speed_analysis: Dict,
 
 
 def _build_task_result(score, reasons, action_count, required,
-                       pauses, speed_ratio, amp_decrease) -> Dict:
+                       pauses, speed_ratio, amp_decrease,
+                       metrics_reliable: bool = True) -> Dict:
     complete = action_count >= required
     return {
         "status": "COMPLETE" if complete else _INCOMPLETE_FLAG,
@@ -316,6 +400,7 @@ def _build_task_result(score, reasons, action_count, required,
         "pauses": pauses,
         "speed_ratio": round(speed_ratio, 3),
         "amplitude_decrease_level": amp_decrease,
+        "rate_metrics_reliable": metrics_reliable,
     }
 
 
@@ -573,6 +658,8 @@ def _process_one_task(
     amplitudes: Dict[str, List[float]] = {"Left": [], "Right": []}
     last_lift: Dict[str, float] = {"Left": 0.0, "Right": 0.0}
     telemetry: List[Dict[str, Any]] = []
+    # 最近一次写入的实时指标，用于仅在变化时记录
+    last_live_metrics: Dict[str, Any] = {}
 
     # ---- annotated video output ----
     annotated_video_dir = output_dir / "videos" if output_dir else None
@@ -686,7 +773,15 @@ def _process_one_task(
                     )
                 # 仅保留腿部骨架与目标点。计数、抬起状态和评分在
                 # 播放器侧栏显示，不再覆盖视频主体。
-                telemetry.append({
+                live_metrics = {
+                    side.lower(): _running_live_metrics(
+                        records[side], amplitudes[side],
+                        TASK_SPEED_THRESHOLDS.get(cfg.task_id),
+                        (AMP_MILD_RATIO, AMP_MODERATE_RATIO),
+                    )
+                    for side in ("Left", "Right")
+                }
+                frame_telemetry = {
                     "frame_index": processed_frame_idx,
                     "time_s": max(0.0, source_time - float(segment_start_s or 0.0)),
                     "sides": {
@@ -697,7 +792,14 @@ def _process_one_task(
                         }
                         for side in ("Left", "Right")
                     },
-                })
+                }
+                # 幅度与速度变化比只在动作完成时变化，逐帧重复会成倍放大
+                # 结果 JSON；仅在变化时写入，前端向前回溯最近一条即可。
+                if live_metrics != last_live_metrics:
+                    frame_telemetry["metrics"] = {"sides": live_metrics}
+                    last_live_metrics.clear()
+                    last_live_metrics.update(live_metrics)
+                telemetry.append(frame_telemetry)
                 video_writer.write(annotated)
 
             if progress and processed_frame_idx % 30 == 0:
@@ -712,13 +814,47 @@ def _process_one_task(
             if target_side is not None and sl != target_side:
                 continue
             pa = _analyze_pauses(records[side], cfg.pause_threshold, cfg.freeze_threshold)
-            sp = _analyze_speed(records[side])
-            am = _analyze_amplitude(amplitudes.get(side, []))
-            score, reasons = _mds_updrs_score(pa, sp, am)
+            ladder = TASK_SPEED_THRESHOLDS.get(cfg.task_id)
+            sp = _analyze_speed(records[side], ladder)
+            am = _analyze_amplitude(
+                amplitudes.get(side, []),
+                relative_min=(AMP_MILD_RATIO, AMP_MODERATE_RATIO),
+            )
+            score, reasons = _mds_updrs_score(
+                pa, sp, am,
+                action_count=count[side],
+                min_actions=MIN_ACTIONS_FOR_RATE_METRICS,
+            )
+            absolute_level = 0
+            rate_hz = 0.0
+            ref_rate = ABSOLUTE_RATE_REFERENCE.get(cfg.task_id)
+            duration_s = (
+                (segment_end_s - segment_start_s)
+                if (segment_start_s is not None and segment_end_s is not None)
+                else (processed_frame_idx / fps if fps else 0.0)
+            )
+            if ref_rate and duration_s > 0 and count[side] > 0:
+                rate_hz = count[side] / duration_s
+                deficit = max(0.0, 1.0 - rate_hz / ref_rate)
+                for index, cut in enumerate(ABSOLUTE_RATE_CUTS):
+                    if deficit >= cut:
+                        absolute_level = index + 1
+                absolute_level = min(absolute_level, 3)
             per_side[sl] = _build_task_result(
                 score, reasons, count[side], required_actions,
                 pa["total_pauses"], sp["speed_ratio"], am["amplitude_decrease"],
+                metrics_reliable=(
+                    count[side] >= MIN_ACTIONS_FOR_RATE_METRICS
+                ),
             )
+            per_side[sl]["rate_hz"] = round(rate_hz, 3)
+            per_side[sl]["absolute_rate_level"] = absolute_level
+            if absolute_level > (per_side[sl].get("score") or 0):
+                per_side[sl]["score"] = absolute_level
+                per_side[sl]["reasons"].append(
+                    f"动作频率 {rate_hz:.2f} Hz 低于参考 {ref_rate:.1f} Hz"
+                    f" → {absolute_level} 级"
+                )
             if count[side] < required_actions:
                 warnings.append(
                     f"{side} {cfg.task_display}动作不足：仅检测到 {count[side]} 次"
