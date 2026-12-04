@@ -52,20 +52,20 @@ class TestPauseComputation:
         assert pa["total_pauses"] == 3
         assert pa["long_freezes"] == 1
         score, _ = _mds_updrs_score(pa, {"slow_level": 0, "speed_ratio": 1.0}, {"amplitude_decrease": 0})
-        assert score == 1  # ceil((3+0+0)/3) = 1
+        assert score == 3  # 取最大值：停顿子分 3 级
 
-        # 无冻结时同样 3 次停顿 → 2 级子分 → 最终 1
+        # 无冻结时同样 3 次停顿 → 2 级子分 → 最终 2
         pa2 = _analyze_pauses([1.6, 1.7, 1.8], freeze_threshold=3.0)
         assert pa2["long_freezes"] == 0
         score2, _ = _mds_updrs_score(pa2, {"slow_level": 0, "speed_ratio": 1.0}, {"amplitude_decrease": 0})
-        assert score2 == 1
+        assert score2 == 2
 
-        # 冻结 + 慢速 + 幅度衰减 → 明显高分
+        # 冻结 + 慢速 + 幅度衰减 → 取最大子分
         score3, _ = _mds_updrs_score(
             pa, {"slow_level": 2, "speed_ratio": 0.5},
             {"amplitude_decrease": 2},
         )
-        assert score3 == 3  # ceil((3+2+2)/3)
+        assert score3 == 3  # max(3, 2, 2)
 
 
 class TestSpeedAnalysis:
@@ -117,6 +117,39 @@ class TestAmplitudeAnalysis:
         amps = [1.0, 1.05, 0.98, 1.0, 1.02, 0.99, 1.01, 1.0, 0.99, 1.0]
         assert _analyze_amplitude(amps)["amplitude_decrease"] == 0
 
+    def test_growing_amplitude_is_not_decrease(self):
+        # 峰值出现在后半段（幅度变大）不应被判成"起始就衰减"
+        amps = [0.3, 0.4, 0.5, 0.7, 0.9, 1.0, 1.0, 1.0]
+        assert _analyze_amplitude(amps)["amplitude_decrease"] == 0
+
+    def test_absolute_small_amplitude_flagged(self):
+        # 幅度一直很小（相对判据看不出），绝对判据应判为偏小
+        amps = [0.55, 0.52, 0.5, 0.53, 0.51, 0.54]
+        assert _analyze_amplitude(amps)["amplitude_decrease"] == 0
+        assert (
+            _analyze_amplitude(amps, absolute_min=(0.45, 0.70))[
+                "amplitude_decrease"
+            ]
+            == 2
+        )
+        severe = [0.3, 0.31, 0.29, 0.3, 0.32, 0.28]
+        assert (
+            _analyze_amplitude(severe, absolute_min=(0.45, 0.70))[
+                "amplitude_decrease"
+            ]
+            == 3
+        )
+
+    def test_absolute_normal_amplitude_not_flagged(self):
+        # 正常张开幅度（1.1~1.3 掌长）不应触发绝对判据
+        amps = [1.15, 1.2, 1.18, 1.22, 1.16, 1.2, 1.19, 1.21]
+        assert (
+            _analyze_amplitude(amps, absolute_min=(0.45, 0.70))[
+                "amplitude_decrease"
+            ]
+            == 0
+        )
+
     def test_leg_amplitude_same_logic(self):
         amps = [1.0, 1.0, 1.0, 0.95, 0.9, 0.6, 0.58, 0.55, 0.5]
         assert leg_analyze_amplitude(amps)["amplitude_decrease"] == 2
@@ -125,6 +158,57 @@ class TestAmplitudeAnalysis:
         # 首个动作略大（1.3），后续稳定在 92% 以上 → 不应误报衰减
         amps = [1.3, 1.25, 1.2, 1.22, 1.2, 1.18, 1.2, 1.19, 1.2, 1.18]
         assert _analyze_amplitude(amps)["amplitude_decrease"] == 0
+
+
+class TestAbsoluteRateSeverity:
+    """绝对严重度：动作频率低于参考值时的分级。"""
+
+    def _level(self, task: str, actions: int, duration: float):
+        from app.modules.providers.hand_motion import HandMotionModule
+
+        return HandMotionModule()._absolute_rate_level(task, actions, duration)
+
+    def test_normal_rate_is_zero(self):
+        # 对指参考 2.5 Hz：3.0 Hz 不亏损
+        level, rate = self._level("finger_opposition", 15, 5.0)
+        assert rate == 3.0
+        assert level == 0
+
+    def test_mild_deficit(self):
+        # 2.0 / 2.5 → 亏损 0.20 → 1 级
+        assert self._level("finger_opposition", 10, 5.0)[0] == 1
+
+    def test_moderate_deficit(self):
+        # 0.6 / 2.5 → 亏损 0.76 → 2 级
+        assert self._level("finger_opposition", 3, 5.0)[0] == 2
+
+    def test_severe_deficit(self):
+        # 0.08 / 2.5 → 亏损 0.97 → 3 级
+        assert self._level("finger_opposition", 1, 12.0)[0] == 3
+
+    def test_no_actions_or_duration(self):
+        assert self._level("finger_opposition", 0, 5.0)[0] == 0
+        assert self._level("finger_opposition", 5, 0.0)[0] == 0
+
+
+class TestShortSequenceGuard:
+
+    def _score(self, action_count: int) -> tuple[int, list[str]]:
+        return _mds_updrs_score(
+            {"total_pauses": 0, "long_freezes": 0},
+            {"slow_level": 4, "speed_ratio": 0.05},
+            {"amplitude_decrease": 3},
+            action_count=action_count,
+        )
+
+    def test_short_sequence_ignores_rate_metrics(self):
+        score, reasons = self._score(3)
+        assert score == 0
+        assert any("不足 5 次" in reason for reason in reasons)
+
+    def test_enough_actions_keep_rate_metrics(self):
+        score, _ = self._score(8)
+        assert score == 4
 
 
 class _LM:
@@ -170,17 +254,34 @@ class TestAlternationDebounce:
             now += 1.0 / 30.0
         return st["alt"]["count"]
 
+    def _dx_for_signal(self, target: float) -> float:
+        """按 _make_hand 的几何反解出产生指定轮替信号幅度所需的 x 差。"""
+        from app.modules.providers.hand_motion import alternation_signal
+
+        unit = alternation_signal(_make_hand(0.01)) / 0.01
+        return target / unit
+
     def test_static_hand_jitter_no_count(self):
-        # 静止手抖动：信号每帧在 ±8.7 之间穿越阈值，方向保持不足 0.12s
-        dx_sequence = [0.026, -0.026] * 60  # 4 秒抖动
+        # 相邻帧在阈值两侧来回穿越、幅度高于阈值，但方向只保持 1/30s，
+        # 远小于 ALT_MIN_DIRECTION_TIME，因此不应计数
+        from app.modules.providers.hand_motion import HandMotionModule
+
+        amplitude = self._dx_for_signal(HandMotionModule.LUNTI_SIGNAL_THRESHOLD * 1.5)
+        dx_sequence = [amplitude, -amplitude] * 60  # 4 秒抖动
         assert self._run_frames(dx_sequence) == 0
 
     def test_real_alternation_counts(self):
         # 真实翻转：+ 方向持续 10 帧（0.33s）后翻转到 - 方向
-        dx_sequence = [0.05] * 10 + [-0.05] * 10
+        from app.modules.providers.hand_motion import HandMotionModule
+
+        amplitude = self._dx_for_signal(HandMotionModule.LUNTI_SIGNAL_THRESHOLD * 2.5)
+        dx_sequence = [amplitude] * 10 + [-amplitude] * 10
         assert self._run_frames(dx_sequence) == 1
 
     def test_slow_real_alternation_counts(self):
         # 慢速翻转同样计数
-        dx_sequence = [0.05] * 20 + [-0.05] * 20
+        from app.modules.providers.hand_motion import HandMotionModule
+
+        amplitude = self._dx_for_signal(HandMotionModule.LUNTI_SIGNAL_THRESHOLD * 2.5)
+        dx_sequence = [amplitude] * 20 + [-amplitude] * 20
         assert self._run_frames(dx_sequence) == 1

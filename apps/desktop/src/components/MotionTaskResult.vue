@@ -4,7 +4,7 @@ import { computed, ref, watch } from "vue";
 
 import { assessmentOutputUrl } from "@/services/api";
 import type { ModuleResult } from "@/types/domain";
-import { formatMetric, TASK_NAMES } from "@/utils/clinicalMetrics";
+import { formatMetric, formatRate, TASK_NAMES } from "@/utils/clinicalMetrics";
 
 interface SideResult {
   status?: string;
@@ -14,6 +14,7 @@ interface SideResult {
   pauses?: number;
   speed_ratio?: number;
   amplitude_decrease_level?: number;
+  rate_metrics_reliable?: boolean;
   reasons?: string[];
 }
 
@@ -39,11 +40,25 @@ interface AnnotatedVideo {
   telemetry?: TelemetryFrame[];
 }
 
+type SideKey = "left" | "right";
+
+/** 后端只在动作完成时写入的累计指标（幅度/速度变化比） */
+interface LiveMetricSet {
+  amplitude?: number | null;
+  amplitude_decrease_level?: number | null;
+  speed_ratio?: number | null;
+  slow_level?: number | null;
+}
+
 interface TelemetryFrame {
   frame_index?: number;
   time_s: number;
   hands?: Record<string, Record<string, { count?: number; state?: string } | boolean>>;
   sides?: Record<string, { count?: number; lift?: number; state?: string }>;
+  metrics?: {
+    hands?: Record<string, Record<string, LiveMetricSet>>;
+    sides?: Record<string, LiveMetricSet>;
+  };
 }
 
 const props = defineProps<{
@@ -137,7 +152,23 @@ const videoUrl = computed(() =>
       )
     : "",
 );
+const taskKeys = computed(() => Object.keys(tasks.value));
+/** 一段视频承载多个任务时（手部不分段），由用户选择侧栏展示哪个任务。 */
+const taskSwitcherVisible = computed(
+  () => !segments.value.length && videos.value.length <= 1 && taskKeys.value.length > 1,
+);
+const manualTaskKey = ref("");
+watch(
+  taskKeys,
+  (keys) => {
+    if (!keys.includes(manualTaskKey.value)) manualTaskKey.value = keys[0] ?? "";
+  },
+  { immediate: true },
+);
 const activeTaskKey = computed(() => {
+  if (taskSwitcherVisible.value && tasks.value[manualTaskKey.value]) {
+    return manualTaskKey.value;
+  }
   const segmentTask = selectedSegment.value?.task_type;
   if (segmentTask && tasks.value[segmentTask]) return segmentTask;
   const videoTask = selectedVideo.value?.segment_id;
@@ -158,9 +189,9 @@ const displayedSideKeys = computed(() =>
 );
 const currentTime = ref(0);
 const finalScoreVisible = ref(false);
-const currentTelemetry = computed(() => {
+const currentFrameIndex = computed(() => {
   const frames = selectedVideo.value?.telemetry ?? [];
-  if (!frames.length) return undefined;
+  if (!frames.length) return -1;
   let low = 0;
   let high = frames.length - 1;
   while (low < high) {
@@ -168,16 +199,106 @@ const currentTelemetry = computed(() => {
     if (frames[middle].time_s <= currentTime.value) low = middle;
     else high = middle - 1;
   }
-  return frames[low];
+  return low;
 });
-function liveSide(side: "left" | "right"): { count?: number; lift?: number; state?: string } | undefined {
+const currentTelemetry = computed(() => {
+  const frames = selectedVideo.value?.telemetry ?? [];
+  return currentFrameIndex.value < 0
+    ? undefined
+    : frames[currentFrameIndex.value];
+});
+/** 幅度/速度变化比只在动作完成时写入帧数据，向前回溯最近一条即为当前值。 */
+const currentMetrics = computed(() => {
+  const frames = selectedVideo.value?.telemetry ?? [];
+  for (let index = currentFrameIndex.value; index >= 0; index -= 1) {
+    const metrics = frames[index]?.metrics;
+    if (metrics) return metrics;
+  }
+  return undefined;
+});
+const STATE_LABELS: Record<string, string> = {
+  OPEN: "张开",
+  TOUCH: "接触",
+  UNKNOWN: "未识别",
+  TURNING: "轮替中",
+  READY: "就绪",
+  CLENCHED: "握紧",
+  LIFTED: "抬起",
+};
+function liveSide(side: SideKey): { count?: number; lift?: number; state?: string } | undefined {
   const frame = currentTelemetry.value;
   if (!frame) return undefined;
   if (frame.sides) return frame.sides[side];
   const hand = frame.hands?.[side];
   const task = hand?.[activeTaskKey.value];
-  return task && typeof task === "object" ? task : undefined;
+  return task && typeof task === "object"
+    ? (task as { count?: number; lift?: number; state?: string })
+    : undefined;
 }
+function liveMetrics(side: SideKey): LiveMetricSet | undefined {
+  const metrics = currentMetrics.value;
+  if (!metrics) return undefined;
+  if (metrics.sides) return metrics.sides[side];
+  return metrics.hands?.[side]?.[activeTaskKey.value];
+}
+function actionCount(side: SideKey) {
+  return liveSide(side)?.count ?? activeTask.value[side]?.detected_actions ?? 0;
+}
+function requiredActions(side: SideKey) {
+  return activeTask.value[side]?.required_actions ?? "—";
+}
+function amplitudePercent(side: SideKey) {
+  const value = liveMetrics(side)?.amplitude;
+  return typeof value === "number" ? formatRate(value) : "—";
+}
+function amplitudeBadge(side: SideKey) {
+  const level = liveMetrics(side)?.amplitude_decrease_level
+    ?? activeTask.value[side]?.amplitude_decrease_level;
+  return typeof level === "number" && level > 0 ? `衰减 ${level} 级` : "";
+}
+function speedRatioValue(side: SideKey) {
+  const value = liveMetrics(side)?.speed_ratio
+    ?? activeTask.value[side]?.speed_ratio;
+  return formatMetric(value);
+}
+function liveState(side: SideKey) {
+  const raw = liveSide(side)?.state;
+  if (!raw) return "—";
+  return STATE_LABELS[raw] ?? raw;
+}
+const sidePrefix = computed(() => {
+  const side = selectedSegment.value?.side ?? selectedVideo.value?.side;
+  if (!side) return "";
+  const left = side === "left";
+  if (props.moduleId === "leg-motion") return left ? "左侧 · " : "右侧 · ";
+  return left ? "左手 · " : "右手 · ";
+});
+const metricRows = computed(() => [
+  {
+    key: "count",
+    label: "动作次数",
+    value: (side: SideKey) => `${actionCount(side)} / ${requiredActions(side)}`,
+    badge: () => "",
+  },
+  {
+    key: "amplitude",
+    label: "幅度",
+    value: (side: SideKey) => amplitudePercent(side),
+    badge: (side: SideKey) => amplitudeBadge(side),
+  },
+  {
+    key: "speed",
+    label: "速度变化比",
+    value: (side: SideKey) => speedRatioValue(side),
+    badge: () => "",
+  },
+  {
+    key: "state",
+    label: "当前状态",
+    value: (side: SideKey) => liveState(side),
+    badge: () => "",
+  },
+]);
 function finalMetricValues(
   key: "pauses" | "speed_ratio" | "amplitude_decrease_level",
   formatted = false,
@@ -273,12 +394,18 @@ watch(videoUrl, () => {
       <header>
         <span><Activity :size="17" /></span>
         <div>
-          <small>{{ finalScoreVisible ? "回放结束 · 展示已计算评分" : "视频回放中 · 同步展示逐帧结果" }}</small>
-          <strong>
-            {{ (selectedSegment?.side ?? selectedVideo?.side) === "left" ? (moduleId === "leg-motion" ? "左侧 · " : "左手 · ") : (selectedSegment?.side ?? selectedVideo?.side) === "right" ? (moduleId === "leg-motion" ? "右侧 · " : "右手 · ") : "" }}{{ TASK_NAMES[activeTaskKey] ?? activeTaskKey }}
-          </strong>
+          <small>{{ finalScoreVisible ? "回放结束 · 数值与评分表一致" : "视频回放中 · 指标随画面更新" }}</small>
+          <strong>{{ sidePrefix }}{{ TASK_NAMES[activeTaskKey] ?? activeTaskKey }}</strong>
         </div>
       </header>
+      <label v-if="taskSwitcherVisible" class="panel-task-select">
+        <span>侧栏任务</span>
+        <select v-model="manualTaskKey">
+          <option v-for="key in taskKeys" :key="key" :value="key">
+            {{ TASK_NAMES[key] ?? key }}
+          </option>
+        </select>
+      </label>
       <div v-if="finalScoreVisible" class="score-reveal-banner">
         <span class="live-dot" />本动作评分已显示
       </div>
@@ -287,27 +414,43 @@ watch(videoUrl, () => {
           <span>{{ side === "left" ? "左侧" : "右侧" }}</span>
           <strong>{{ activeTask[side]?.score ?? "—" }}<small>/ 4</small></strong>
           <em :class="activeTask[side]?.status === 'COMPLETE' ? 'complete' : 'incomplete'">
-            {{ liveSide(side)?.count ?? activeTask[side]?.detected_actions ?? 0 }} 次动作
+            {{ actionCount(side) }} / {{ requiredActions(side) }} 次
           </em>
         </section>
       </div>
-      <section v-else class="motion-live-telemetry" :class="{ unavailable: !currentTelemetry }">
-        <header><span class="live-dot" />视频同步信息<strong>Frame {{ currentTelemetry?.frame_index ?? "—" }} · {{ formatMetric(currentTime, 1) }} s</strong></header>
-        <div v-for="side in displayedSideKeys" :key="side">
-          <span>{{ side === "left" ? "左侧" : "右侧" }}</span>
-          <strong>{{ liveSide(side)?.state ?? "暂无逐帧数据" }}</strong>
-          <small>
-            动作 {{ liveSide(side)?.count ?? 0 }} 次
-            <template v-if="liveSide(side)?.lift !== undefined"> · lift {{ formatMetric(liveSide(side)?.lift, 3) }}</template>
-          </small>
+      <section class="motion-live-metrics" :class="{ unavailable: !currentMetrics }">
+        <header>
+          <span class="live-dot" />
+          <span>实时指标</span>
+          <strong>Frame {{ currentTelemetry?.frame_index ?? "—" }} · {{ formatMetric(currentTime, 1) }} s</strong>
+        </header>
+        <div class="motion-live-metric-grid" :class="{ 'single-side': displayedSideKeys.length === 1 }">
+          <span class="metric-cell metric-head" />
+          <span
+            v-for="side in displayedSideKeys"
+            :key="`head-${side}`"
+            class="metric-cell metric-head"
+          >
+            {{ side === "left" ? "左侧" : "右侧" }}
+          </span>
+          <template v-for="row in metricRows" :key="row.key">
+            <span class="metric-cell metric-label">{{ row.label }}</span>
+            <span
+              v-for="side in displayedSideKeys"
+              :key="`${row.key}-${side}`"
+              class="metric-cell metric-value"
+            >
+              {{ row.value(side) }}
+              <em v-if="row.badge(side)">{{ row.badge(side) }}</em>
+            </span>
+          </template>
         </div>
+        <small v-if="!currentMetrics" class="metric-hint">本次结果没有逐帧指标，上方为最终评分值。</small>
       </section>
       <dl v-if="finalScoreVisible" class="motion-current-metrics score-reveal">
         <div><dt>停顿次数</dt><dd>{{ finalMetricValues("pauses") }}</dd></div>
-        <div><dt>速度变化比</dt><dd>{{ finalMetricValues("speed_ratio", true) }}</dd></div>
-        <div><dt>幅度递减等级</dt><dd>{{ finalMetricValues("amplitude_decrease_level") }}</dd></div>
       </dl>
-      <p>{{ finalScoreVisible ? "当前动作录像与评分可作为一个完整片段保留或裁剪。" : "回放结束后展示已计算的评分。" }}</p>
+      <p>{{ finalScoreVisible ? "回放结束，逐帧指标已收敛为评分表中的同一数值。" : "动作次数、幅度与速度变化比按当前播放位置实时累计。" }}</p>
     </aside>
     </div>
     <div
@@ -357,6 +500,9 @@ watch(videoUrl, () => {
               <div><dt>速度变化比</dt><dd>{{ formatMetric(sides[side]?.speed_ratio) }}</dd></div>
               <div><dt>幅度递减等级</dt><dd>{{ sides[side]?.amplitude_decrease_level ?? "—" }}</dd></div>
             </dl>
+            <span v-if="sides[side]?.rate_metrics_reliable === false" class="metrics-unreliable">
+              动作数不足，速度/幅度未参与评分
+            </span>
             <span
               class="completion-state"
               :class="sides[side]?.status === 'COMPLETE' ? 'complete' : 'incomplete'"
